@@ -1,0 +1,104 @@
+@startuml
+' Заголовок: BPMN-діаграма PlantUML для POST /shorten/create
+' Опис: Високорівневий потік створення короткого URL у сервісі.
+' Примітки:
+' - Діаграма використовує BPMN-подібний потік активностей із «доріжками» (swimlanes).
+' - Висвітлює типові результати: 201 Створено, 422 Некоректні дані, 429 Забагато запитів, 500 Внутрішня помилка.
+' - Пов’язані файли (шляхи відносно application/):
+'     routes/api.php -> POST /shorten/create
+' app/Http/Controllers/Api/ShortenedUrlController.php -> store()
+'     app/Http/Requests/StoreShortenedUrlRequest.php -> валідація
+' app/Services/Implementation/ShortUrlService.php -> create()
+'     app/Repositories/* -> збереження
+' app/Events/ShortenedUrlCreated.php & app/Listeners/ShortenedUrlCreatedListener.php -> побічні ефекти подій
+'
+skinparam backgroundColor #FFFFFF
+skinparam activity {
+  BackgroundColor<<success>> #E6FFED
+  BackgroundColor<<error>> #FFECEC
+  BackgroundColor<<io>> #E6F0FF
+  BackgroundColor<<service>> #FFF7E6
+  BackgroundColor<<gateway>> #F5F5F5
+  BorderColor #888888
+}
+
+' Легенда для зрозумілості всім
+legend right
+  Сірий = Розгалуження/шлюз (gateway)
+  Жовтий = Сервіс/логіка (service)
+  Блакитний = Ввід/вивід або дані (io)
+  Зелений = Успіх (success)
+  Рожевий = Помилка (error)
+end legend
+
+title POST /shorten/create — Створення короткого URL (BPMN-стиль)
+
+partition "Клієнт" {
+  start
+  :Підготувати JSON тіло\n{
+    "url": "https://example.com/page",
+    "expires_at": "2025-12-31T23:59:59Z" (optional)
+  };
+  :POST /api/shorten/create; <<io>>
+}
+
+partition "API (Laravel)" {
+  :Middleware обмеження частоти\n(throttle:15,1); <<gateway>>
+  if (Перевищено ліміт?) then (так)
+    :HTTP 429 Забагато запитів (Too Many Requests); <<error>>
+    stop
+  else (ні)
+  endif
+
+  :StoreShortenedUrlRequest\nперевірка валідності; <<gateway>>
+  if (Дані валідні?) then (так)
+    :ShortenedUrlController@store; <<service>>
+  else (ні)
+    :HTTP 422 Некоректні дані\n(Unprocessable Entity); <<error>>
+    stop
+  endif
+}
+
+partition "Доменний сервіс" {
+  :ShortUrlService@create(originalUrl, expiresAt); <<service>>
+  :Згенерувати унікальний короткий код; <<service>>
+  :Почати транзакцію БД; <<service>>
+}
+
+partition "Репозиторій/БД" {
+  :Зберегти ShortenedUrl\n(original_url, short_code, expires_at); <<io>>
+}
+
+partition "Доменний сервіс" {
+  :Підтвердити транзакцію; <<service>>
+  :Випустити подію ShortenedUrlCreated; <<service>>
+}
+
+partition "Слухач подій" {
+  :ShortenedUrlCreatedListener\n(наприклад, логування/метрики); <<service>>
+}
+
+partition "API (Laravel)" {
+  :Повернути ресурс (ShortenedUrlResource); <<io>>
+  :HTTP 201 Створено\n{
+    "id": number,
+    "original_url": string,
+    "short_code": string,
+    "short_url": string,
+    "expires_at": datetime|null,
+    "clicks": number
+  }; <<success>>
+  stop
+}
+
+' Шлях помилки всередині сервісу (якщо стаються виключення)
+note
+
+end note right of "Доменний сервіс"
+    Якщо під час збереження стається будь-який виняток:
+    - Відкотити транзакцію
+    - Залогувати помилку
+    - Відповісти 500 Внутрішня помилка сервера
+end note
+
+@enduml
